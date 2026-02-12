@@ -1,0 +1,21 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "app/api/queue/route.ts": {
+      "experimentalTriggers": [
+        {
+          "type": "queue/v1beta",
+          "topic": "reindex-search",
+          "consumer": "indexer",
+          "retryAfterSeconds": 60
+        },
+        {
+          "type": "queue/v1beta",
+          "topic": "generate-tts",
+          "consumer": "synthesizer",
+          "retryAfterSeconds": 60
+        }
+      ]
+    }
+  }
+}

@@ -1,36 +1,111 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Decoupled Revalidation with Vercel Workflows
+
+A minimal PoC showing how to move heavy background work out of a CMS webhook's critical path using [Vercel Workflows](https://vercel.com/docs/workflow).
+
+## The Problem
+
+A typical CMS webhook handler does everything inline — cache invalidation, search reindexing, TTS generation — and returns only after all operations complete. One slow or failed operation means the entire webhook times out or returns 503.
+
+```
+POST /webhooks/revalidate
+  ├── invalidateByTag()        ← fast
+  ├── revalidateSearch()       ← slow, DB-heavy
+  └── revalidateTts()          ← slow, many downstream ops
+  └── Promise.allSettled → 503 if ANY fails
+```
+
+## The Solution
+
+Decouple the critical path (cache invalidation) from the heavy background work (search reindexing, TTS generation). The webhook awaits only `invalidateByTag()` and then fires off durable workflows that run independently with automatic retries.
+
+```
+POST /webhooks/revalidate
+  ├── invalidateByTag()           ← awaited
+  ├── start(reindexSearch)        ← fire-and-forget workflow
+  └── start(generateTts)          ← fire-and-forget workflow
+  └── 201 immediately
+```
+
+## Project Structure
+
+```
+src/app/
+  webhooks/revalidate/route.ts   — POST handler (the webhook endpoint)
+  workflows/reindex-search.ts    — Durable workflow: search reindexing
+  workflows/generate-tts.ts      — Durable workflow: TTS generation
+  page.tsx                       — Demo landing page with trigger button
+  layout.tsx                     — Root layout (Geist fonts, metadata)
+  globals.css                    — Tailwind + CSS variables
+next.config.mjs                  — withWorkflow() wrapper
+tsconfig.json                    — TypeScript config + workflow plugin
+```
+
+## Key Concepts
+
+### Workflow Directives
+
+- **`'use workflow'`** — Marks an exported async function as a durable workflow. The `withWorkflow()` Next.js plugin compiles it so that calling it via `start()` dispatches it as a background job.
+- **`'use step'`** — Marks a function as an individually retriable step within a workflow. Each step runs in isolation — if one fails, it retries without re-running previous steps.
+
+### Starting Workflows
+
+Workflows **cannot** be called directly — you must use `start()` from `workflow/api`:
+
+```ts
+import { start } from 'workflow/api'
+import { reindexSearchWorkflow } from '@/app/workflows/reindex-search'
+
+// start() enqueues the workflow and returns quickly
+await start(reindexSearchWorkflow, [entries])
+```
+
+### Local Dev vs Vercel
+
+- **`invalidateByTag()`** — No-op locally (wrapped in try/catch), works against Vercel CDN in production.
+- **Workflows** — Run in-process locally via the Workflow DevKit. On Vercel, they compile into isolated API routes backed by durable queues with retry, persistence, and observability in the Workflow dashboard.
 
 ## Getting Started
 
-First, run the development server:
-
 ```bash
-npm run dev
-# or
-yarn dev
-# or
+pnpm install
 pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open [http://localhost:3000](http://localhost:3000) to see the demo page with a "Trigger Webhook" button.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+### Test with curl
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+```bash
+curl -X POST http://localhost:3000/webhooks/revalidate \
+  -H "Content-Type: application/json" \
+  -d '{"cacheTag":"blog-posts","entryId":"entry-123","entries":[{"id":"1","slug":"hello","title":"Hello World"}]}'
+```
 
-## Learn More
+Expected response: `201` with `{"revalidated":true,"cacheTag":"blog-posts","entryId":"entry-123"}`
 
-To learn more about Next.js, take a look at the following resources:
+## Webhook Payload Shape
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+```json
+{
+  "cacheTag": "blog-posts",
+  "entryId": "entry-123",
+  "entries": [
+    { "id": "1", "slug": "hello-world", "title": "Hello World" }
+  ]
+}
+```
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## Tech Stack
 
-## Deploy on Vercel
+- **Next.js 14** (App Router)
+- **Vercel Workflow DevKit** (`workflow` package) — `'use workflow'` / `'use step'` directives
+- **@vercel/functions** — `invalidateByTag()` for CDN cache invalidation
+- **Tailwind CSS** — Styling
+- **TypeScript**
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+## Gotchas
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+- **`next.config.mjs` uses a CJS import workaround** — Next.js 14 doesn't support `next.config.ts`, and `workflow/next` is a CJS module, so we use `import pkg from "workflow/next"; const { withWorkflow } = pkg;`.
+- **Step functions must live in the same file as their workflow** — The bundler discovers steps by tracing imports within the workflow file. Don't extract step functions to separate utility files.
+- **Don't put client components (`'use client'` / `useState`) in files that the workflow bundler traces** — The workflow transform bundles all files it discovers into a server-side step route. Client-only React hooks will cause build failures.
+- **The `.well-known/workflow/` directory is auto-generated** — Don't edit files in `src/app/.well-known/`. They're created by `withWorkflow()` during build/dev.
